@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GroupShuffleSplit, train_test_split
 
 
 DATA_DIR = Path("data")
@@ -147,6 +147,42 @@ def filter_min_observed(df, min_months_at_t1=6):
     if "months_at_t1" not in df.columns:
         raise ValueError("call add_derived_features first")
     return df.loc[df["months_at_t1"] >= min_months_at_t1].copy()
+
+
+def get_splits_by_borrower(
+    df,
+    group_col="UserName",
+    test_size=0.2,
+    val_size=0.2,
+    random_state=RANDOM_STATE,
+):
+    """Group-aware 64/16/20 train/val/test split. Every borrower (``group_col``)
+    ends up in exactly one split — eliminates the cross-split leakage that
+    `get_splits` allows.
+
+    Stratification is **not** enforced; per-split default rates should be
+    similar by law of large numbers given ~85k unique borrowers, but the
+    caller should verify.
+
+    Returns ``(train, val, test)`` as DataFrames preserving the input index.
+    Borrowers with NaN ``group_col`` are kept as a single virtual group called
+    ``"__unknown__"`` so they all land in one split rather than scattering.
+    """
+    if group_col not in df.columns:
+        raise ValueError(f"missing group column {group_col!r}")
+    groups = df[group_col].fillna("__unknown__").astype(str).to_numpy()
+    gss_test = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=random_state)
+    tv_idx, test_idx = next(gss_test.split(df, groups=groups))
+    groups_tv = groups[tv_idx]
+    gss_val = GroupShuffleSplit(n_splits=1, test_size=val_size, random_state=random_state)
+    train_rel, val_rel = next(gss_val.split(np.arange(len(tv_idx)), groups=groups_tv))
+    train_idx = tv_idx[train_rel]
+    val_idx = tv_idx[val_rel]
+    return (
+        df.iloc[train_idx].copy(),
+        df.iloc[val_idx].copy(),
+        df.iloc[test_idx].copy(),
+    )
 
 
 if __name__ == "__main__":
