@@ -48,9 +48,15 @@ def apply_states(df):
     Required columns (from ``bondora_loader.load_joined``):
         Status, DefaultDate, loan_status, is_default, days_past_due_principal
 
-    Default at t1 takes precedence — a loan with ``DefaultDate <= T1`` is
-    DEFAULTED regardless of its 2021 Status. At t2 the active-loans branch
-    splits CURRENT vs. LATE on ``days_past_due_principal``.
+    **Precedence rule (revised after validation V1.3):** the loan's *current*
+    Status / loan_status at the snapshot date wins over historical
+    DefaultDate. A loan with ``DefaultDate <= T1`` whose ``Status == 'Repaid'``
+    at the 2021 snapshot is REPAID, not DEFAULTED: a defaulted loan that has
+    since been repaid is, today, repaid. Symmetrically at t2.
+
+    Empirically this affects ~6% of the cohort at t1 (10,743 / 179,235 loans),
+    or 15% of all loans we'd otherwise label DEFAULTED at t1. See
+    `validation_data.ipynb` §V1.3.
     """
     required = {"Status", "DefaultDate", "loan_status", "is_default",
                 "days_past_due_principal"}
@@ -60,21 +66,23 @@ def apply_states(df):
 
     out = df.copy()
 
-    # state at t1
+    # state at t1 — current Status takes precedence over historical default
     s1 = pd.Series(np.nan, index=df.index, dtype="float64")
+    is_repaid_t1 = df["Status"] == "Repaid"
     defaulted_t1 = df["DefaultDate"].notna() & (df["DefaultDate"] <= T1)
-    s1[defaulted_t1] = int(UnifiedState.DEFAULTED)
-    s1[~defaulted_t1 & (df["Status"] == "Repaid")] = int(UnifiedState.REPAID)
-    s1[~defaulted_t1 & (df["Status"] == "Late")] = int(UnifiedState.LATE)
-    s1[~defaulted_t1 & (df["Status"] == "Current")] = int(UnifiedState.CURRENT)
+    s1[is_repaid_t1] = int(UnifiedState.REPAID)
+    s1[~is_repaid_t1 & defaulted_t1] = int(UnifiedState.DEFAULTED)
+    s1[~is_repaid_t1 & ~defaulted_t1 & (df["Status"] == "Late")] = int(UnifiedState.LATE)
+    s1[~is_repaid_t1 & ~defaulted_t1 & (df["Status"] == "Current")] = int(UnifiedState.CURRENT)
     out["state_at_t1"] = s1
 
-    # state at t2
+    # state at t2 — current loan_status takes precedence over is_default flag
     s2 = pd.Series(np.nan, index=df.index, dtype="float64")
-    s2[df["loan_status"] == "Repaid"] = int(UnifiedState.REPAID)
+    is_repaid_t2 = df["loan_status"] == "Repaid"
     defaulted_t2 = (df["loan_status"] == "Defaulted") | (df["is_default"] == 1)
-    s2[defaulted_t2] = int(UnifiedState.DEFAULTED)
-    active = (df["loan_status"] == "Active") & ~defaulted_t2
+    s2[is_repaid_t2] = int(UnifiedState.REPAID)
+    s2[~is_repaid_t2 & defaulted_t2] = int(UnifiedState.DEFAULTED)
+    active = ~is_repaid_t2 & ~defaulted_t2 & (df["loan_status"] == "Active")
     dpd = df["days_past_due_principal"]
     is_late = dpd.notna() & (dpd > 0)
     s2[active & is_late] = int(UnifiedState.LATE)
